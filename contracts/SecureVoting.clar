@@ -7,6 +7,8 @@
 (define-constant ERR_INVALID_PARAMS (err u1006))
 (define-constant ERR_VOTER_NOT_REGISTERED (err u1007))
 (define-constant ERR_CANNOT_DELEGATE_TO_SELF (err u1008))
+(define-constant ERR_SNAPSHOT_NOT_FOUND (err u1009))
+(define-constant SNAPSHOT_INTERVAL u288)
 
 (define-data-var election-counter uint u0)
 
@@ -21,6 +23,12 @@
 (define-map registered-voters {election-id: uint, voter: principal} bool)
 (define-map election-admins {election-id: uint, admin: principal} bool)
 (define-map delegations {election-id: uint, voter: principal} {delegate: principal, expiry-block: uint})
+(define-map election-snapshots {election-id: uint, snapshot-index: uint} {
+    block-height: uint,
+    total-votes: uint,
+    candidate-votes: (list 10 uint)
+})
+(define-map election-snapshot-count {election-id: uint} uint)
 
 (define-public (create-election (title (string-ascii 100)) (description (string-ascii 500)) 
     (duration-blocks uint) (candidates (list 10 (string-ascii 50))))
@@ -89,6 +97,7 @@
         (map-set election-votes {election-id: election-id, candidate: candidate} {vote-count: (+ current-votes vote-weight)})
         (map-set voter-records {election-id: election-id, voter: tx-sender} {candidate: candidate, vote-block: stacks-block-height})
         (map-set elections election-id (merge election {total-votes: (+ (get total-votes election) vote-weight)}))
+        (if (should-create-snapshot election-id) (create-ballot-snapshot election-id) false)
         (ok vote-weight)
     )
 )
@@ -185,4 +194,50 @@
 
 (define-read-only (get-contract-info)
     (ok {total-elections: (var-get election-counter), current-block: stacks-block-height})
+)
+
+(define-private (should-create-snapshot (election-id uint))
+    (let ((election (unwrap! (map-get? elections election-id) false))
+          (last-snapshot (default-to u0 (map-get? election-snapshot-count {election-id: election-id})))
+          (snapshot-block (+ (get start-block election) (* last-snapshot SNAPSHOT_INTERVAL))))
+        (and (>= stacks-block-height (+ snapshot-block SNAPSHOT_INTERVAL)) (< stacks-block-height (get end-block election)))
+    )
+)
+
+(define-private (create-ballot-snapshot (election-id uint))
+    (let (
+        (election (unwrap! (map-get? elections election-id) false))
+        (current-count (default-to u0 (map-get? election-snapshot-count {election-id: election-id})))
+        (new-index (+ current-count u1))
+        (candidates (get candidates election))
+        (votes-list (map get-snapshot-vote-count candidates))
+    )
+        (map-set election-snapshots {election-id: election-id, snapshot-index: new-index} {
+            block-height: stacks-block-height,
+            total-votes: (get total-votes election),
+            candidate-votes: votes-list
+        })
+        (map-set election-snapshot-count {election-id: election-id} new-index)
+        true
+    )
+)
+
+(define-private (get-snapshot-vote-count (candidate (string-ascii 50)))
+    (default-to u0 (get vote-count (map-get? election-votes {election-id: u1, candidate: candidate})))
+)
+
+(define-read-only (get-ballot-snapshot (election-id uint) (snapshot-index uint))
+    (let ((snapshot (map-get? election-snapshots {election-id: election-id, snapshot-index: snapshot-index})))
+        (match snapshot snap (ok snap) (err ERR_SNAPSHOT_NOT_FOUND))
+    )
+)
+
+(define-read-only (get-snapshot-count (election-id uint))
+    (default-to u0 (map-get? election-snapshot-count {election-id: election-id}))
+)
+
+(define-read-only (get-all-snapshots (election-id uint))
+    (let ((count (get-snapshot-count election-id)))
+        (ok {snapshot-count: count, election-id: election-id})
+    )
 )
